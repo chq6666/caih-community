@@ -62,6 +62,58 @@ class TagReaderTest {
         assertNull(tags.lyrics)
     }
 
+    @Test
+    fun `ordinary title comment and technical user text never become plain lyrics`() {
+        val bytes = id3v23(listOf(
+            "TIT2" to textFrame("[12:30] A title"),
+            "COMM" to usltFrame("Created with an encoder"),
+            "TXXX" to txxxFrame("MusicBrainz Track Id", "4bdce414"),
+            "TXXX" to txxxFrame("REPLAYGAIN_TRACK_GAIN", "+1.2 dB"),
+            "TXXX" to txxxFrame("LYRICIST", "A name"),
+            "TXXX" to txxxFrame("LYRICS", "纯音乐，请欣赏"),
+        ))
+        assertNull(TagReader.read(bytes).lyrics)
+    }
+
+    @Test
+    fun `explicit karaoke fields support untimed utf8 and utf16`() {
+        val plain = "无时轴第一句\n无时轴第二句"
+        val utf16 = byteArrayOf(1, -1, -2) + "UNSYNCED LYRICS".toByteArray(Charsets.UTF_16LE) +
+            byteArrayOf(0, 0, -1, -2) + plain.toByteArray(Charsets.UTF_16LE)
+        for (frame in listOf(
+            "TXXX" to txxxFrame("lyrics", plain),
+            "TXXX" to utf16,
+            "USLT" to usltFrameUtf16(plain),
+        )) {
+            assertEquals(plain, TagReader.read(id3v23(listOf(frame))).lyrics)
+        }
+        assertEquals(plain, TagReader.read(flac(null, plain)).lyrics)
+        assertEquals(plain, TagReader.read(mp4(null, plain)).lyrics)
+    }
+
+    @Test
+    fun `short timed comments and custom text outrank unsynchronized lyrics`() {
+        val timed = "[00:04:500]真正的歌词"
+        for (frame in listOf(
+            "COMM" to usltFrame(timed),
+            "COMM" to usltFrameUtf16(timed),
+            "TXXX" to txxxFrame("custom", timed),
+        )) {
+            val bytes = id3v23(listOf("USLT" to usltFrame("纯文本歌词"), frame))
+            assertEquals(timed, TagReader.read(bytes).lyrics)
+        }
+    }
+
+    @Test
+    fun `a timed credit or html response cannot hide the real lyrics`() {
+        val bytes = id3v23(listOf(
+            "USLT" to usltFrame("[00:01]作曲：甲\n[00:02]编曲：乙\n[00:03]纯音乐"),
+            "TXXX" to txxxFrame("lyrics", "<html>404 Not Found</html>"),
+            "TXXX" to txxxFrame("LRC", "有效歌词"),
+        ))
+        assertEquals("有效歌词", TagReader.read(bytes).lyrics)
+    }
+
     // ------------------------------------------------------------------ MP4
 
     @Test

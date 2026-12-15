@@ -53,7 +53,11 @@ internal class AudioFileStore(
     data class Entry(val key: AudioIdentity, val name: String, val size: Long, val etag: String?, val partial: Boolean = false)
     data class Snapshot(val entries: Map<AudioIdentity, Entry>, val bytes: Long)
     private val index = LinkedHashMap<AudioIdentity, Entry>()
-    private val suffixes = listOf("audio", "info", "tags")
+    private val suffixes = listOf("audio", "info", "tags", "lrc")
+    private companion object {
+        const val MAX_TAGS = 1024 * 1024
+        const val MAX_LYRICS = 512 * 1024
+    }
     private fun file(key: AudioIdentity, ext: String) = File(dir, key.id + "." + ext)
     fun temp(): File {
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Cannot create audio cache")
@@ -78,7 +82,11 @@ internal class AudioFileStore(
             if (entry != null) index[entry.key] = entry
         }
         val keep = index.keys.flatMap { key -> suffixes.map { file(key, it).name } }.toHashSet()
-        dir.listFiles()?.forEach { if (it.isFile && it.name !in keep) it.delete() }
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && (f.name !in keep ||
+                    f.extension == "tags" && f.length() !in 1L..MAX_TAGS ||
+                    f.extension == "lrc" && f.length() !in 1L..MAX_LYRICS)) f.delete()
+        }
         prune(0)
     }
 
@@ -112,9 +120,11 @@ internal class AudioFileStore(
         suffixes.forEach { file(key,it).delete() }
     }
 
+    private fun used(e: Entry) = e.size + file(e.key, "info").length() +
+        file(e.key, "tags").length() + file(e.key, "lrc").length()
+
     /** Limit includes cover/lyrics and the index, not just the audio length. */
     private fun prune(incoming: Long, protect: AudioIdentity? = null): Boolean {
-        fun used(e: Entry) = e.size + file(e.key,"tags").length() + file(e.key,"info").length()
         var total = index.values.sumOf(::used) + incoming
         if (total > limit) {
             val oldest = index.values.map { it to file(it.key, "audio").lastModified() }.sortedBy { it.second }
@@ -184,14 +194,37 @@ internal class AudioFileStore(
     }
 
     fun writeTags(key: AudioIdentity, data: ByteArray) {
-        val e = index[key] ?: return
-        if (data.isEmpty() || data.size > 1024 * 1024 || e.size + data.size > limit) return
-        val tags = file(key,"tags")
-        if (tags.exists() || !prune(data.size.toLong(), key)) return
+        writeSidecar(key, "tags", data, MAX_TAGS)
+    }
+
+    fun writeLyrics(key: AudioIdentity, text: String) {
+        if (text.length > MAX_LYRICS || text.isBlank()) return
+        writeSidecar(key, "lrc", text.toByteArray(Charsets.UTF_8), MAX_LYRICS)
+    }
+
+    private fun writeSidecar(key: AudioIdentity, ext: String, data: ByteArray, maxBytes: Int) {
+        val entry = index[key] ?: return
+        if (data.size !in 1..maxBytes) return
+        val target = file(key, ext)
+        val delta = data.size - target.length()
+        if (used(entry) + delta > limit) return
         val tmp = temp()
         try {
             tmp.writeBytes(data)
-            tmp.renameTo(tags)
+            // Android replaces an existing file atomically within one directory. Never unlink
+            // the old file first. Evict other songs only once the replacement is committed.
+            if (!tmp.renameTo(target)) {
+                if (File.separatorChar != '\\' || !target.isFile) return
+                // JVMs on Windows may refuse to rename over an existing destination.
+                val old = File(dir, tmp.name + ".old")
+                if (!target.renameTo(old)) return
+                if (!tmp.renameTo(target)) {
+                    old.renameTo(target)
+                    return
+                }
+                old.delete()
+            }
+            if (delta > 0) prune(0, key)
         } finally { tmp.delete() }
     }
 
@@ -203,9 +236,15 @@ internal class AudioFileStore(
         DataInputStream(audio.inputStream()).use { input -> ByteArray(size).also { input.readFully(it) } }
     }.getOrNull()
 
-    fun readTags(key: AudioIdentity): ByteArray? = runCatching {
-        val f = file(key,"tags")
-        if (f.length() in 1..1048576L) f.readBytes() else null
+    fun readTags(key: AudioIdentity): ByteArray? = readSidecar(key, "tags", MAX_TAGS)
+
+    fun readLyrics(key: AudioIdentity): String? = runCatching {
+        readSidecar(key, "lrc", MAX_LYRICS)?.decodeToString(throwOnInvalidSequence = true)?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun readSidecar(key: AudioIdentity, ext: String, maxBytes: Int): ByteArray? = runCatching {
+        val f = file(key, ext)
+        if (f.length() in 1L..maxBytes) f.readBytes() else null
     }.getOrNull()
 
     fun clear(): Boolean {

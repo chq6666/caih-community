@@ -16,6 +16,7 @@ class AudioFileStoreTest {
     private val song = Song(0, "山风 🎧", "/music/01%20track.mp3", compactTags = true)
     private val audio = ByteArray(1024) { (it % 251).toByte() }
     private val tags = "[00:01.00]第一句".toByteArray()
+    private val lyrics = "[00:01.00]第一句\n[00:02.25]夜雨 🌙"
 
     private fun key(song: Song = this.song, mode: String = "auto") = AudioIdentity.of(server, song, mode)
     private fun file(id: AudioIdentity, ext: String) = File(dir, "${id.id}.$ext")
@@ -92,9 +93,11 @@ class AudioFileStoreTest {
         assertFalse(original.publish(interrupted, valid.copy(key = key(mode = "lite"))))
         assertTrue(original.snapshot().bytes >= valid.size + interrupted.length())
         val orphan = save(original, key(mode = "lite"))
+        original.writeLyrics(orphan.key, lyrics)
         assertTrue(file(orphan.key, "info").delete())
         val corrupt = save(original, key(mode = "original"))
         original.writeTags(corrupt.key, tags)
+        original.writeLyrics(corrupt.key, lyrics)
         file(corrupt.key, "info").writeBytes(byteArrayOf(1, 2))
         val restored = store()
         assertEquals(mapOf(valid.key to valid), restored.snapshot().entries)
@@ -121,11 +124,119 @@ class AudioFileStoreTest {
         val disk = store()
         val previous = save(disk, key())
         disk.writeTags(previous.key, tags)
+        disk.writeLyrics(previous.key, lyrics)
         val latest = save(disk, key(), etag = "\"new\"")
         assertNull(disk.open(previous))
         assertNull(disk.readTags(latest.key))
+        assertNull(disk.readLyrics(latest.key))
         assertEquals(latest, disk.find(latest.key))
         assertArrayEquals(audio, disk.open(latest)!!.use { it.readBytes() })
+    }
+
+    @Test fun lyricsSurviveRestartAlongsideIndependentArtworkAndKeepTheAudioScope() {
+        val disk = store()
+        disk.writeLyrics(key(), lyrics)
+        assertNull(disk.readLyrics(key()))
+        val item = save(disk, key())
+        val other = save(disk, key(mode = "lite"))
+        disk.writeTags(item.key, tags)
+        val before = disk.snapshot().bytes
+        disk.writeLyrics(item.key, lyrics)
+        assertEquals(before + lyrics.toByteArray().size, disk.snapshot().bytes)
+        assertArrayEquals(lyrics.toByteArray(), file(item.key, "lrc").readBytes())
+        val reopened = store()
+        assertEquals(lyrics, reopened.readLyrics(item.key))
+        assertNull(reopened.readLyrics(other.key))
+        assertArrayEquals(tags, reopened.readTags(item.key))
+        reopened.remove(item.key)
+        assertNull(reopened.readLyrics(item.key))
+        assertEquals(setOf(other.key), reopened.snapshot().entries.keys)
+    }
+
+    @Test fun replacingTagsAndLyricsAtCapacityOnlyChargesTheDifference() {
+        val disk = store()
+        val item = save(disk, key())
+        val other = save(disk, key(mode = "lite"))
+        disk.writeTags(item.key, tags)
+        disk.writeLyrics(item.key, lyrics)
+        val used = disk.snapshot().bytes
+        val better = tags + byteArrayOf(10)
+        val more = lyrics + "字"
+        disk.resize(used + 1)
+        disk.writeTags(item.key, better)
+        assertArrayEquals(better, disk.readTags(item.key))
+        assertEquals(lyrics, disk.readLyrics(item.key))
+        disk.resize(used + 1 + "字".toByteArray().size)
+        disk.writeLyrics(item.key, more)
+        assertEquals(more, disk.readLyrics(item.key))
+        assertEquals(disk.limit, disk.snapshot().bytes)
+        assertEquals(other, disk.find(other.key))
+        disk.writeTags(item.key, byteArrayOf(1))
+        disk.writeLyrics(item.key, "雨")
+        assertEquals(used - tags.size - lyrics.toByteArray().size + 1 + "雨".toByteArray().size, disk.snapshot().bytes)
+        val reopened = store()
+        assertArrayEquals(byteArrayOf(1), reopened.readTags(item.key))
+        assertEquals("雨", reopened.readLyrics(item.key))
+    }
+
+    @Test fun impossibleReplacementsPreserveBothOriginalsAndDoNotEvictAnotherSong() {
+        val disk = store()
+        val item = save(disk, key())
+        disk.writeTags(item.key, tags)
+        disk.writeLyrics(item.key, lyrics)
+        val single = disk.snapshot().bytes
+        save(disk, key(mode = "lite"))
+        val before = disk.snapshot()
+        disk.resize(before.bytes)
+        // Even after evicting the other song, audio + index + both sidecars would exceed the limit by one.
+        val increase = (before.bytes - single + 1).toInt()
+        disk.writeTags(item.key, tags + ByteArray(increase))
+        disk.writeLyrics(item.key, lyrics + "x".repeat(increase))
+        disk.writeTags(item.key, byteArrayOf())
+        disk.writeTags(item.key, ByteArray(1024 * 1024 + 1))
+        disk.writeLyrics(item.key, " \n")
+        assertEquals(before, disk.snapshot())
+        assertArrayEquals(tags, disk.readTags(item.key))
+        assertEquals(lyrics, disk.readLyrics(item.key))
+    }
+
+    @Test fun lyricsLimitIsInUtf8BytesAndMalformedOrOversizedFilesAreMisses() {
+        val disk = store()
+        val item = save(disk, key())
+        val limit = 512 * 1024
+        val exact = "界".repeat(limit / 3) + "ab"
+        assertEquals(limit, exact.toByteArray().size)
+        disk.writeLyrics(item.key, exact)
+        disk.writeLyrics(item.key, exact + "x")
+        assertTrue(disk.readLyrics(item.key) == exact)
+        val lrc = file(item.key, "lrc")
+        lrc.writeBytes(byteArrayOf(0xc3.toByte(), 0x28))
+        assertNull(disk.readLyrics(item.key))
+        lrc.writeBytes(ByteArray(limit + 1))
+        assertNull(disk.readLyrics(item.key))
+        val reopened = store()
+        assertFalse(lrc.exists())
+        assertEquals(item, reopened.find(item.key))
+    }
+
+    @Test fun oldIndexWithoutLyricsStillSupportsArtworkRepairAndNewLyrics() {
+        val disk = store()
+        val item = save(disk, key())
+        disk.writeTags(item.key, tags)
+        // Version 1 ended after the ETag. Version 2 appends the partial flag.
+        val info = file(item.key, "info")
+        val current = info.readBytes()
+        info.writeBytes(current.copyOf(current.size - 1).apply { this[3] = 1 })
+        val old = store()
+        assertEquals(item, old.find(item.key))
+        assertNull(old.readLyrics(item.key))
+        assertArrayEquals(tags, old.readTags(item.key))
+        val repaired = tags + byteArrayOf(42)
+        old.writeTags(item.key, repaired)
+        old.writeLyrics(item.key, lyrics)
+        val restored = store()
+        assertEquals(lyrics, restored.readLyrics(item.key))
+        assertArrayEquals(repaired, restored.readTags(item.key))
     }
 
     @Test fun defaultLimitAllowsTwoGiBWithoutIntegerOverflow() {
@@ -168,18 +279,22 @@ class AudioFileStoreTest {
         val newer = save(disk, key(mode = "original"))
         disk.writeTags(replayed.key, tags)
         disk.writeTags(oldest.key, tags)
+        disk.writeLyrics(replayed.key, lyrics)
+        disk.writeLyrics(oldest.key, lyrics)
         assertTrue(file(replayed.key, "audio").setLastModified(1_600_000_000_000L))
         assertTrue(file(oldest.key, "audio").setLastModified(1_601_000_000_000L))
         assertTrue(file(newer.key, "audio").setLastModified(1_602_000_000_000L))
         disk.open(replayed)!!.close()
 
-        // Omitting either the index or tags from the calculation would let all three fit.
+        // Omitting the index, tags or lyrics would let all three fit.
         val used = dir.listFiles()!!.sumOf { it.length() }
         disk.resize(used)
         assertEquals(3, disk.snapshot().entries.size)
         disk.resize(used - 1)
         assertNull(disk.find(oldest.key))
         assertNull(disk.readTags(oldest.key))
+        assertNull(disk.readLyrics(oldest.key))
+        assertEquals(lyrics, disk.readLyrics(replayed.key))
         assertArrayEquals(tags, disk.readTags(replayed.key))
         val after = disk.snapshot()
         assertEquals(setOf(replayed.key, newer.key), after.entries.keys)
@@ -245,6 +360,7 @@ class AudioFileStoreTest {
         val disk = store()
         val entry = save(disk, key())
         disk.writeTags(entry.key, tags)
+        disk.writeLyrics(entry.key, lyrics)
         save(disk, AudioIdentity.of("https://other.example.org", song, "original"))
         disk.temp().writeBytes(audio)
         assertTrue(disk.clear())
@@ -253,6 +369,7 @@ class AudioFileStoreTest {
         assertEquals(0L, disk.snapshot().bytes)
         assertNull(disk.open(entry))
         assertNull(disk.readTags(entry.key))
+        assertNull(disk.readLyrics(entry.key))
         assertEquals(0L, store().snapshot().bytes)
         assertEquals("留存", unrelated.readText())
         assertArrayEquals(audio, neighbor.readBytes())

@@ -38,14 +38,6 @@ object Config {
     /** 读取音频元数据时只取前 1 MB（网页里 `Range: bytes=0-1048575`） */
     const val METADATA_RANGE_BYTES = 1024 * 1024
 
-    /**
-     * 是否在“音频里没有内嵌歌词”时再请求 server.js 的 `/lyrics/:playlistId/:song`。
-     *
-     * 默认关闭：网页端只用内嵌标签，服务端那份 `.lrc` 是独立的文件，可能和音频不是同一版本，
-     * 一旦用上就会“歌词和歌声对不上”。需要时把它改成 true 即可。
-     */
-    const val LYRICS_ENDPOINT_FALLBACK = false
-
     /** 网页默认曲目显示名（歌单下拉的文案），APP 里用文件夹名作为默认名字 */
     fun defaultPlaylistName(id: String) = id
 }

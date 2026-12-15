@@ -27,8 +27,8 @@ object PlaylistApi {
 
     fun musicListUrl(playlistId: String): String = "${Config.BASE_URL}/music-list/${pathEncode(playlistId)}"
 
-    fun lyricsUrl(playlistId: String, songBaseName: String): String =
-        "${Config.BASE_URL}/lyrics/${pathEncode(playlistId)}/${pathEncode(songBaseName)}"
+    fun lyricsUrl(playlistId: String, songBaseName: String, urlQuery: String = ""): String =
+        "${Config.BASE_URL}/lyrics/${pathEncode(playlistId)}/${pathEncode(songBaseName)}$urlQuery"
 
     /** path segment 编码：空格要变成 %20 而不是 +（服务端按路径参数解析） */
     fun pathEncode(s: String): String =

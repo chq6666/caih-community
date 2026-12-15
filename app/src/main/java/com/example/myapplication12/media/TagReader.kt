@@ -11,7 +11,7 @@ import java.nio.charset.CodingErrorAction
  *
  * 网页端用一个 1MB 的 Range 请求 + jsmediatags 同时拿到封面和歌词；
  * Android 侧不引第三方库，这里自己实现同样的三种容器：
- *   · MP3  → ID3v2（APIC 封面 / USLT·SYLT·TXXX 歌词）
+ *   · MP3  → ID3v2（APIC 封面 / USLT·SYLT·TXXX·COMM 歌词）
  *   · M4A  → MP4 atom（covr / ©lyr）
  *   · FLAC → 元数据块（PICTURE / VORBIS_COMMENT 里的 LYRICS）
  *
@@ -171,7 +171,16 @@ object TagReader {
 
     // ------------------------------------------------------------------ ID3v2
 
-    private class TextCandidate(val kind: Int, val text: String) // kind 越小优先级越高
+    private class TextCandidate(val kind: Int, val text: String, val explicit: Boolean = true)
+
+    private val lyricFields = setOf(
+        "LYRICS", "LYRIC", "LRC", "LYRICSTEXT", "UNSLYRIC", "UNSYNCEDLYRICS", "SYNCEDLYRICS",
+        "UNSYNCHRONISEDLYRICS", "UNSYNCHRONIZEDLYRICS", "SYNCHRONISEDLYRICS", "SYNCHRONIZEDLYRICS",
+        "歌词", "歌詞", "同步歌词", "滚动歌词", "内嵌歌词",
+    )
+
+    private fun lyricField(name: String): Boolean =
+        name.uppercase().filterNot { it.isWhitespace() || it == '_' || it == '-' || it == '\uFEFF' } in lyricFields
 
     private fun readId3v2(b: ByteArray): AudioTags {
         if (b.size < 10) return AudioTags(null, null)
@@ -226,14 +235,13 @@ object TagReader {
                     if (!text.isNullOrBlank()) candidates += TextCandidate(1, text)
                 }
 
-                id == "TXXX" || id == "TXX" -> {
-                    val text = parseUserText(b, dataStart, dataEnd)
-                    if (!text.isNullOrBlank()) candidates += TextCandidate(2, text)
+                id == "TXXX" || id == "TXX" || id == "COMM" || id == "COM" -> {
+                    describedText(b, dataStart, dataEnd, comment = id.startsWith("C"))?.let { candidates += it }
                 }
 
                 id.startsWith("T") -> {
                     val text = decodeTextFrame(b, dataStart, dataEnd)
-                    if (!text.isNullOrBlank()) candidates += TextCandidate(3, text)
+                    if (LrcParser.looksLikeLrc(text)) candidates += TextCandidate(4, text, explicit = false)
                 }
             }
             pos = dataStart + size
@@ -249,15 +257,21 @@ object TagReader {
         return decodeByEncoding(b, start + 1, end - start - 1, enc)
     }
 
-    private fun parseUserText(b: ByteArray, start: Int, end: Int): String {
-        if (start >= end) return ""
+    private fun describedText(b: ByteArray, start: Int, end: Int, comment: Boolean): TextCandidate? {
+        // COMM has a three-byte language code before its description. TXXX has none.
+        val descStart = start + if (comment) 4 else 1
+        if (descStart >= end) return null
         val enc = b[start].toInt() and 0xFF
-        val descEnd = afterTerminator(b, start + 1, end, enc)
-        val valueStart = minOf(descEnd, end)
-        val desc = decodeByEncoding(b, start + 1, maxOf(0, descEnd - 1 - (start + 1)), enc)
-        val value = decodeByEncoding(b, valueStart, end - valueStart, enc)
-        // 有些软件把歌词放在 TXXX:LYRICS 这类自定义帧里
-        return if (value.isNotBlank()) value else desc
+        val valueStart = afterTerminator(b, descStart, end, enc)
+        val kind = if (comment) 3 else 2
+        if (valueStart >= end) {
+            val text = decodeByEncoding(b, descStart, end - descStart, enc).trimEnd('\u0000')
+            return TextCandidate(kind, text, explicit = false)
+        }
+        val terminator = if (enc == 1 || enc == 2) 2 else 1
+        val desc = decodeByEncoding(b, descStart, maxOf(0, valueStart - descStart - terminator), enc)
+        val text = decodeByEncoding(b, valueStart, end - valueStart, enc)
+        return TextCandidate(kind, text, explicit = lyricField(desc))
     }
 
     private fun parseUslt(b: ByteArray, start: Int, end: Int): String? {
@@ -276,7 +290,8 @@ object TagReader {
         val entries = ArrayList<Pair<Double, String>>()
         while (p < end) {
             val textEnd = afterTerminator(b, p, end, enc)
-            val textLen = maxOf(0, (textEnd - 1) - p)
+            val terminator = if (enc == 1 || enc == 2) 2 else 1
+            val textLen = maxOf(0, textEnd - terminator - p)
             val text = decodeByEncoding(b, p, textLen, enc).trim()
             if (textEnd + 4 > end) break
             val ms = be32(b, textEnd)
@@ -305,16 +320,16 @@ object TagReader {
     }
 
     /**
-     * 按“USLT → SYLT → TXXX → 其它文本帧”的优先级挑第一段像 LRC 的文本，
-     * 与网页（jsmediatags 的 knownKeys 顺序 USLT → SYLT → lyrics…）保持一致，
-     * 避免同一文件里两种歌词帧被选错导致时间轴对不上。
+     * 优先选能解析出有效时间行的歌词。无时间轴时只相信明确的歌词字段，
+     * 普通注释、编码器名称、音量增益等 TXXX 文本不参与纯文本回退。
      */
     private fun pickLyrics(candidates: List<TextCandidate>): String? {
-        if (candidates.isEmpty()) return null
-        val ordered = candidates.sortedBy { it.kind }
-        for (c in ordered) if (LrcParser.looksLikeLrc(c.text)) return c.text
-        for (c in ordered) if (c.kind <= 2 && c.text.isNotBlank()) return c.text
-        return null
+        var plain: String? = null
+        for (candidate in candidates.sortedBy { it.kind }) {
+            if (LrcParser.hasTimedLine(candidate.text)) return candidate.text
+            if (plain == null && candidate.explicit) plain = LrcParser.plainText(candidate.text)
+        }
+        return plain
     }
 
     // ------------------------------------------------------------------ MP4
@@ -322,7 +337,7 @@ object TagReader {
     private fun readMp4(b: ByteArray): AudioTags {
         val ilst = findAtom(b, 0, b.size, "ilst", 0) ?: return AudioTags(null, null)
         var cover: ByteArray? = null
-        val texts = ArrayList<String>()
+        val texts = ArrayList<TextCandidate>()
 
         var p = ilst.first
         while (p + 8 <= ilst.second) {
@@ -347,7 +362,10 @@ object TagReader {
                         val payloadEnd = minOf(q + dSize, itemEnd)
                         if (payloadStart < payloadEnd) {
                             if (isCovr && cover == null) cover = b.copyOfRange(payloadStart, payloadEnd)
-                            if (isLyr) texts += String(b, payloadStart, payloadEnd - payloadStart, Charsets.UTF_8)
+                            if (isLyr) {
+                                val encoding = if (be32(b, q + 8) == 2) Charsets.UTF_16 else Charsets.UTF_8
+                                texts += TextCandidate(0, String(b, payloadStart, payloadEnd - payloadStart, encoding))
+                            }
                         }
                     }
                     q += dSize
@@ -356,8 +374,7 @@ object TagReader {
             p += size
         }
 
-        val lyrics = texts.firstOrNull { LrcParser.looksLikeLrc(it) } ?: texts.firstOrNull()
-        return AudioTags(cover, lyrics)
+        return AudioTags(cover, pickLyrics(texts))
     }
 
     private fun atomSize(b: ByteArray, off: Int, limit: Int): Int? {
@@ -404,7 +421,7 @@ object TagReader {
     private fun readFlac(b: ByteArray): AudioTags {
         var pos = 4
         var cover: ByteArray? = null
-        val texts = ArrayList<String>()
+        val texts = ArrayList<TextCandidate>()
 
         while (pos + 4 <= b.size) {
             val header = b[pos].toInt() and 0xFF
@@ -431,11 +448,10 @@ object TagReader {
                             val kv = String(b, p, vlen, Charsets.UTF_8)
                             val eq = kv.indexOf('=')
                             if (eq > 0) {
-                                val key = kv.substring(0, eq).uppercase()
-                                if (key == "LYRICS" || key == "UNSYNCEDLYRICS" || key == "LYRIC" ||
-                                    key == "UNSYNCHRONISED LYRICS"
-                                ) {
-                                    texts += kv.substring(eq + 1)
+                                val key = kv.substring(0, eq)
+                                if (lyricField(key)) texts += TextCandidate(0, kv.substring(eq + 1))
+                                else if (key.equals("COMMENT", true)) {
+                                    texts += TextCandidate(1, kv.substring(eq + 1), explicit = false)
                                 }
                             }
                             p += vlen
@@ -465,7 +481,6 @@ object TagReader {
             if (isLast) break
         }
 
-        val lyrics = texts.firstOrNull { LrcParser.looksLikeLrc(it) } ?: texts.firstOrNull()
-        return AudioTags(cover, lyrics)
+        return AudioTags(cover, pickLyrics(texts))
     }
 }

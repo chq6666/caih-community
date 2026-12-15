@@ -217,7 +217,43 @@ private fun CoverBlock() {
 private fun LyricsBlock() {
     val p = LocalPalette.current
     val lyrics = AppController.lyrics
-    if (lyrics.isEmpty()) return
+    val song = PlayerController.currentSong ?: return
+    val loading = AppController.lyricsLoading
+    val message = AppController.lyricMessage
+    val plain = AppController.plainLyrics
+    if (lyrics.isEmpty() && plain == null && !loading && message.isEmpty()) return
+    var search by remember(song.url) { mutableStateOf(false) }
+    if (search) LyricSearchDialog(song, onDismiss = { search = false }, onChosen = {
+        search = false
+        AppController.useMatchedLyrics(song, it)
+    })
+    if (lyrics.isEmpty()) {
+        Column(
+            Modifier.fillMaxWidth().background(p.surface2, RoundedCornerShape(16.dp)).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            SectionLabel(if (plain == null) "歌词" else "歌词 · 纯文本")
+            if (plain != null) {
+                key(song.url) {
+                    Text(plain, modifier = Modifier.fillMaxWidth().heightIn(max = 230.dp)
+                        .verticalScroll(rememberScrollState()), color = p.text, fontSize = 16.sp, lineHeight = 27.sp)
+                }
+            }
+            if (loading) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(Modifier.size(16.dp), color = p.accent, strokeWidth = 2.dp)
+                    Text("正在加载歌词…", color = p.text2, fontSize = 14.sp)
+                }
+            } else {
+                if (message.isNotBlank()) Text(message, color = p.text2, fontSize = 14.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PillButton("重新加载", AppController::retryLyrics)
+                    PillButton("联网找词", { search = true }, active = true)
+                }
+            }
+        }
+        return
+    }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier
@@ -257,6 +293,9 @@ private fun LyricsBlock() {
                 PillButton(text = "+0.1s", onClick = { AppController.adjustLyricOffset(0.1f) })
                 PillButton(text = "+0.5s", onClick = { AppController.adjustLyricOffset(0.5f) })
                 PillButton(text = "归零", onClick = { AppController.resetLyricOffset() })
+                PillButton(text = "联网找词", onClick = { search = true })
+                PillButton(text = if (loading) "加载中…" else "重新加载",
+                    enabled = !loading, onClick = AppController::retryLyrics)
             }
 
             Text(

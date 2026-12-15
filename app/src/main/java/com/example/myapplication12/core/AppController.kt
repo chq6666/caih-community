@@ -17,7 +17,7 @@ import com.example.myapplication12.media.LrcParser
 import com.example.myapplication12.media.PlaybackService
 import com.example.myapplication12.media.PlayerController
 import com.example.myapplication12.media.PlaybackCache
-import com.example.myapplication12.media.TagReader
+import com.example.myapplication12.media.SongMetadata
 import com.example.myapplication12.net.Http
 import com.example.myapplication12.net.ListenTogether
 import com.example.myapplication12.net.PlaylistApi
@@ -38,8 +38,8 @@ object AppController {
     private const val CONVERGE_DELAY_MS = 700L
     private const val MAX_FOLLOW_ATTEMPTS = 10
 
-    /** 切歌后先让播放流占住带宽，再拉 1MB 标签（封面/歌词），避免互相饿死 */
-    private const val METADATA_DELAY_MS = 1500L
+    /** Leave the initial connection to playback. Compact responses and saved metadata need no long delay. */
+    private const val METADATA_DELAY_MS = 350L
 
     lateinit var prefs: Prefs
         private set
@@ -97,6 +97,10 @@ object AppController {
     var lyrics by mutableStateOf<List<LyricsLine>>(emptyList())
         private set
 
+    var plainLyrics by mutableStateOf<String?>(null)
+        private set
+    var lyricMessage by mutableStateOf("")
+        private set
     var lyricsLoading by mutableStateOf(false)
         private set
 
@@ -114,7 +118,7 @@ object AppController {
     var showLyricDebug by mutableStateOf(false)
 
     private val tagCache = android.util.LruCache<String, AudioTags>(12)
-    private var metaRequestId = 0
+    @Volatile private var metaRequestId = 0
     private var playlistRequestId = 0
     var loadingPlaylistId by mutableStateOf<String?>(null)
         private set
@@ -573,42 +577,62 @@ object AppController {
         coverBitmap = null
         coverImage = null
         lyrics = emptyList()
+        plainLyrics = null
+        lyricMessage = ""
         lyricsLoading = false
     }
 
-    private fun loadMetadata(song: Song) {
-        clearMetadata()
+    fun retryLyrics() {
+        val song = PlayerController.currentSong ?: return
+        if (!lyricsLoading) loadMetadata(song, force = true)
+    }
+
+    fun useMatchedLyrics(song: Song, text: String) {
+        if (song.url != PlayerController.currentSong?.url) return
+        val timed = LrcParser.parse(text)
+        val plain = if (timed.isEmpty()) LrcParser.plainText(text) else null
+        if (timed.isEmpty() && plain == null) return
+        metaRequestId++
+        lyrics = timed
+        plainLyrics = plain
+        lyricsLoading = false
+        lyricMessage = ""
+        tagCache.put(song.tagUrl, AudioTags(tagCache.get(song.tagUrl)?.cover, text))
+        PlaybackCache.rememberMetadata(song, null, text)
+        PlayerController.onAnyStateChange?.invoke()
+    }
+
+    private fun loadMetadata(song: Song, force: Boolean = false) {
+        if (force) metaRequestId++ else clearMetadata()
         val reqId = metaRequestId
+        val url = song.tagUrl
+        val id = selectedPlaylistId
+        val memory = tagCache.get(url)
         lyricsLoading = true
-        // 先让播放流把带宽占住：现场日志里切歌后 ~200ms 就报 MediaPlayer -38，
-        // 而这一刻正好又在拉 1MB 标签（封面/歌词）—— 小水管/弱网下两者会互相饿死，
-        // 表现就是“切歌后一直重连、跳回开头”。
-        MainThread.postDelayed(METADATA_DELAY_MS) {
+        lyricMessage = ""
+        val delay = if (force || memory?.lyrics != null || PlaybackCache.canReplay(song)) 0L else METADATA_DELAY_MS
+        MainThread.postDelayed(delay) {
             if (reqId != metaRequestId) return@postDelayed
-            val localOnly = offlineQueue && PlaybackCache.usingLocal
             Worker.run {
-                val url = song.tagUrl
-                val tags = if (PlaybackCache.attached) {
-                    PlaybackCache.loadTags(song) { if (localOnly) null else Http.getBytes(url, Config.METADATA_RANGE_BYTES) }
-                        ?.let { TagReader.read(it) }
-                } else {
-                    tagCache.get(url) ?: Http.getBytes(url, Config.METADATA_RANGE_BYTES)
-                        ?.let { TagReader.read(it) }?.also { tagCache.put(url, it) }
-                } ?: AudioTags(null, null)
-                var lines = LrcParser.parse(tags.lyrics)
-                if (lines.isEmpty() && Config.LYRICS_ENDPOINT_FALLBACK) {
-                    // 默认关闭：服务端 .lrc 与音频未必同版本，用错会让歌词整体对不上（见 Config 注释）
-                    val playlistId = selectedPlaylistId
-                    if (playlistId != null) {
-                        val lrc = PlaylistApi.fetchLyrics(playlistId, song.baseName)
-                        if (lrc != null) lines = LrcParser.parse(lrc)
+                val result = runCatching {
+                    SongMetadata.load(song, id, memory, force,
+                        current = { reqId == metaRequestId },
+                        cached = { PlaybackCache.cachedMetadata(song) },
+                        prefix = { PlaybackCache.originalPrefix(song) },
+                    )
+                }.getOrElse { error ->
+                    Diag.log("LYRIC", "读取失败 ${error.javaClass.simpleName}")
+                    MainThread.post {
+                        if (reqId == metaRequestId) {
+                            lyricsLoading = false
+                            lyricMessage = "歌词读取失败，请重试"
+                        }
                     }
+                    return@run
                 }
-                Diag.log(
-                    "LYRIC",
-                    "'${song.name}' 标签文本=${tags.lyrics?.length ?: 0}字 解析=${lines.size}行" +
-                        " 内嵌=${if (tags.lyrics != null) "有" else "无"}",
-                )
+                if (reqId != metaRequestId) return@run
+                val tags = result.tags
+                Diag.log("LYRIC", "来源=${result.source} 时间行=${result.lines.size} 纯文本=${result.plain != null} 请求异常=${result.requestFailed}")
                 val bitmap = tags.cover?.let { data ->
                     try {
                         // A small compressed tag can still contain a very large image.
@@ -627,10 +651,22 @@ object AppController {
                 }
                 MainThread.post {
                     if (reqId != metaRequestId) return@post
-                    coverBitmap = bitmap
-                    coverImage = bitmap?.asImageBitmap()
-                    lyrics = lines
+                    if (bitmap != null || !force) {
+                        coverBitmap = bitmap
+                        coverImage = bitmap?.asImageBitmap()
+                    }
+                    lyrics = result.lines
+                    plainLyrics = result.plain
                     lyricsLoading = false
+                    lyricMessage = when {
+                        tags.lyrics != null -> ""
+                        result.requestFailed -> "歌词暂时未能加载"
+                        else -> "这首歌没有可用的内嵌或同名歌词"
+                    }
+                    // Never let a failed response become a permanent cache hit.
+                    if (tags.lyrics != null || tags.cover != null) tagCache.put(url, tags)
+                    val saveText = tags.lyrics.takeUnless { result.source == "saved" }
+                    PlaybackCache.rememberMetadata(song, result.bytesToSave, saveText)
                     PlayerController.onAnyStateChange?.invoke()
                 }
             }

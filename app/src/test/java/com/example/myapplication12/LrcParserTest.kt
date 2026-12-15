@@ -59,6 +59,58 @@ class LrcParserTest {
     }
 
     @Test
+    fun `whole seconds colon fractions and enhanced words share the same clock`() {
+        val raw = "\uFEFF[ar:歌手]\r\n[0:1]开头\r\n[00:12:34]<00:12.34>你<00:12.90>好\r\n" +
+            "[00:14:007]<100,200,0>早<300,250,0>安\n<01:02.5>One <01:03>two"
+        assertTrue(LrcParser.looksLikeLrc(raw))
+        val lines = LrcParser.parse(raw)
+        assertEquals(listOf("开头", "你好", "早安", "One two"), lines.map { it.en })
+        assertEquals(1.0, lines[0].timeSec, 0.001)
+        assertEquals(12.34, lines[1].timeSec, 0.001)
+        assertEquals(14.007, lines[2].timeSec, 0.001)
+        assertEquals(62.5, lines[3].timeSec, 0.001)
+    }
+
+    @Test
+    fun `a repeated chorus cannot discard the following verse as a translation`() {
+        val lines = LrcParser.parse("[00:01][01:28]副歌\n[00:10]A[00:11]B\n[01:05]保留[现场]版本")
+        assertEquals(listOf("副歌", "A", "B", "保留[现场]版本", "副歌"), lines.map { it.en })
+        assertEquals(listOf(1.0, 10.0, 11.0, 65.0, 88.0), lines.map { it.timeSec })
+        assertEquals(3, LrcParser.activeIndex(lines, 66.0))
+    }
+
+    @Test
+    fun `interleaved and restarted translations preserve unmatched lines`() {
+        val raw = "[00:01]A\n[00:01]甲\n[00:05]B\n[01:10]C\n[00:05:02]乙\n[00:08]间奏\n[01:09:99]丙"
+        val lines = LrcParser.parse(raw)
+        assertEquals(listOf("A", "B", "间奏", "C"), lines.map { it.en })
+        assertEquals(listOf("甲", "乙", "", "丙"), lines.map { it.zh })
+    }
+
+    @Test
+    fun `known plain lyrics retain genuine lines without manufacturing timestamps`() {
+        val raw = "\uFEFF[ti:标题]\r\n[ar:歌手][al:专辑]\r\n[by:填词]\n[offset:20]\n" +
+            "作词：作者\n\n 500 Miles \r\n  [副歌]等风来 \n\u0000"
+        assertTrue(LrcParser.parse(raw).isEmpty())
+        assertEquals("500 Miles\n[副歌]等风来", LrcParser.plainText(raw))
+        assertEquals("仍然是歌词", LrcParser.plainText("[00:02]词：作者\n仍然是歌词"))
+    }
+
+    @Test
+    fun `plain fallback never revives credits placeholders or error pages`() {
+        for (raw in listOf(
+            null, "", "  \r\n\uFEFF\u0000", "[ti:Song][ar:Someone]", "[00:01.00]词：作者\n[00:04]Lyrics by Writer",
+            "作曲：作者\n编曲：作者", "[00:00:00]纯音乐，请欣赏", "此歌曲为纯音乐，请您欣赏！",
+            "暂无歌词", "此歌曲为没有填词的纯音乐，请您欣赏", "暂无歌词，欢迎贡献歌词",
+            "(Instrumental)", "Lyrics not found", "404 Not Found", "Cannot GET /lyrics/demo",
+            "<!DOCTYPE html><html>[00:01]not lyrics</html>", "<p>bad gateway</p>", """{"error":"no lyrics"}""",
+        )) {
+            assertEquals(raw, null, LrcParser.plainText(raw))
+            assertTrue(raw, LrcParser.parse(raw).isEmpty())
+        }
+    }
+
+    @Test
     fun `formatTime matches web implementation`() {
         assertEquals("0:00", LrcParser.formatTime(0.0))
         assertEquals("0:07", LrcParser.formatTime(7.9))
@@ -130,5 +182,7 @@ class LrcParserTest {
         assertEquals(1.5, parsed[0].timeSec, 0.02)
         assertEquals("world", parsed[1].en)
         assertEquals(62.25, parsed[1].timeSec, 0.02)
+        val end = LrcParser.fromSyncedEntries(listOf(59.999 to "minute"))
+        assertEquals(59.999, LrcParser.parse(end).single().timeSec, 0.0001)
     }
 }

@@ -72,6 +72,7 @@ object PlaybackCache {
         var complete = false
         var committed = false
         var tags: ByteArray? = null
+        var lyricText: String? = null
     }
     @Volatile private var active: Request? = null
 
@@ -459,33 +460,55 @@ object PlaybackCache {
             val received = r.transfer?.completedSize ?: -1L
             val actual = if (entry.size < 0) entry.copy(size = received) else entry
             r.committed = received == actual.size && runCatching { store.publish(file, actual) }.getOrDefault(false)
-            if (r.committed) r.tags?.let { runCatching { store.writeTags(r.key, it) } }
+            if (r.committed) persistMetadata(r)
         }
         r.tags = null
+        r.lyricText = null
         file.delete()
         update()
         main.post { if (active === r) writing = false }
     }
 
-    /** Metadata is already fetched for the player. Save that response alongside the audio. */
-    internal fun loadTags(song: Song, fetch: () -> ByteArray?): ByteArray? {
-        val r = active
-        if (r == null || r.discarded || r.session !== Config.session || r.song != song) return fetch()
-        if (r.validated) store.readTags(r.key)?.let { return it }
-        if (!song.compactTags && r.validated) {
-            // On legacy servers the tags are simply the beginning of this same audio file.
-            store.readPrefix(r.key, Config.METADATA_RANGE_BYTES)?.let { return it }
-        }
-        val data = fetch() ?: return null
-        if (data.size in 1..1048576) disk.execute {
-            if (!r.discarded && active === r) {
-                if (r.committed) {
-                    runCatching { store.writeTags(r.key, data) }
-                    update()
-                } else r.tags = data
+    // Identity is the same song even if restoring a playlist changed its displayed index.
+    private fun forSong(song: Song): Request? = active?.takeIf {
+        !it.discarded && it.session === Config.session && it.song.src == song.src && it.song.urlQuery == song.urlQuery
+    }
+
+    /** Called on a metadata worker. Lyrics are identical across a song's cached audio qualities. */
+    internal fun cachedMetadata(song: Song): Pair<ByteArray?, String?> {
+        val r = forSong(song) ?: return null to null
+        val key = r.key
+        val text = store.readLyrics(key) ?: listOf("auto", "lite", "original")
+            .filter { it != key.mode }.firstNotNullOfOrNull { store.readLyrics(key.copy(mode = it)) }
+        return store.readTags(key) to text
+    }
+
+    internal fun originalPrefix(song: Song): ByteArray? {
+        val r = forSong(song) ?: return null
+        val original = r.key.copy(mode = "original")
+        return store.readPrefix(original, Config.METADATA_RANGE_BYTES)
+            ?: store.readPrefix(original.copy(compact = !original.compact), Config.METADATA_RANGE_BYTES)
+    }
+
+    internal fun rememberMetadata(song: Song, raw: ByteArray?, lyrics: String?) {
+        val r = forSong(song) ?: return
+        if (raw == null && lyrics.isNullOrBlank()) return
+        disk.execute {
+            if (active !== r || r.discarded) return@execute
+            if (raw != null && raw.size in 1..Config.METADATA_RANGE_BYTES) r.tags = raw
+            if (!lyrics.isNullOrBlank()) r.lyricText = lyrics
+            if (r.committed) {
+                persistMetadata(r)
+                r.tags = null
+                r.lyricText = null
+                update()
             }
         }
-        return data
+    }
+
+    private fun persistMetadata(r: Request) {
+        r.lyricText?.let { text -> runCatching { store.writeLyrics(r.key, text) } }
+        r.tags?.let { data -> runCatching { store.writeTags(r.key, data) } }
     }
 
     private fun fail(r: Request) {
@@ -517,7 +540,7 @@ object PlaybackCache {
                     commitIfReady(r)
                 } else runCatching {
                     if (store.publishPrefix(file, entry, source.contiguousBytes)) {
-                        r.tags?.let { store.writeTags(entry.key, it) }
+                        persistMetadata(r)
                     }
                 }
             }

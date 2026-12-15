@@ -3,15 +3,33 @@ package com.example.myapplication12.media
 import com.example.myapplication12.core.LyricsLine
 
 /**
- * LRC 解析，逻辑与网页里的 `parseLRC()` 一一对应：
+ * LRC 解析，支持重复时间点、逐字标记和双语歌词。
  *
  * 酷我风格的歌词文件里，前面是英文（原词）时间轴，中间出现一次时间戳“倒退”>30s，
  * 之后是中文翻译时间轴。检测到这次倒退就把两部分配对成 {time, en, zh}。
  */
 object LrcParser {
 
-    private val TS_RE = Regex("""\[(\d{1,2}):(\d{2}(?:\.\d+)?)]([^\[]*)""")
-    private val LRC_HINT_RE = Regex("""\[\d{1,2}:\d{2}[.:]\d+]""")
+    private const val CLOCK = """([0-9]{1,3}):([0-5]?[0-9](?:[.:][0-9]+)?)"""
+    private val TIMESTAMP = Regex("""\[$CLOCK]""")
+    private val WORD = Regex("""<(?:$CLOCK|\d+,\d+(?:,\d+)?)>""")
+    private val FIRST_WORD = Regex("""^<($CLOCK)>""")
+    private val METADATA = Regex(
+        """\[(?:ti|ar|al|au|by|offset|length|id|re|ve|tool|la|language|kana|total|hash|sign|ver|title|artist|album)\s*:[^\]\r\n]*]""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val WEB_PAGE = Regex(
+        """<\s*(?:!doctype|html|head|body|title|script|style|div|h[1-6]|pre|iframe|p|a\s+href|\?xml)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ERROR_RESPONSE = Regex(
+        """^(?:\{\s*"|\[\s*\{|HTTP/[\d.]+\s+[45]\d\d|[45]\d\d$|Cannot (?:GET|POST) |Error\s*[:：]|请求失败|页面不存在|歌词加载失败|(?:[45]\d\d\s+)?(?:Access Denied|Bad Gateway|Internal Server Error|Forbidden|Not Found|Unauthorized|Service Unavailable|Gateway Timeout)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val PLACEHOLDER = Regex(
+        """^(?:(?:本歌曲|本首歌曲|此歌曲|该歌曲|此曲|此歌)?(?:为|是)?(?:(?:没有填词的)?纯音乐|暂无(?:滚动)?歌词|无歌词|没有歌词)(?:[，, ]*(?:请(?:您)?欣赏|欢迎(?:贡献|补充)歌词))?|instrumental|no lyrics(?: available| found)?|lyrics not found|null|undefined)[。.!！]*$""",
+        RegexOption.IGNORE_CASE,
+    )
 
     /**
      * 一定不显示的行：制作信息、翻译声明、分隔符。
@@ -32,62 +50,93 @@ object LrcParser {
         Regex("""^Mastered\s+by""", RegexOption.IGNORE_CASE),
         Regex("""^(作词|作曲|编曲|制作人|监制|出品|录音|混音|母带|和声|吉他|贝斯|鼓|弦乐|统筹|企划|发行|OP|SP|ISRC)\s*[:：]"""),
         Regex("""^(词|曲)\s*[:：]"""),
+        Regex("""^(?:歌名|歌手|演唱|专辑|词曲|作词作曲|歌词提供|翻译|title|artist|album|author|composer|lyricist|lyrics)\s*[:：]""", RegexOption.IGNORE_CASE),
         Regex("""^以下歌词翻译由"""),
-        Regex("""^.*歌词翻译由.*提供$"""),
     )
+
+    private fun shouldSkip(text: String): Boolean {
+        val unwrapped = text.trim('[', ']', '(', ')', '（', '）', ' ')
+        return unwrapped.isBlank() || PLACEHOLDER.matches(unwrapped) ||
+            ("歌词翻译由" in text && text.endsWith("提供")) ||
+            SKIP_PATTERNS.any { it.containsMatchIn(unwrapped) }
+    }
+
+    private fun cleanedLines(raw: String?): Sequence<String> {
+        if (raw.isNullOrBlank()) return emptySequence()
+        val content = raw.replace('\u0000', '\n').trimStart { it.isWhitespace() || it == '\uFEFF' }
+        if (WEB_PAGE.containsMatchIn(content) || ERROR_RESPONSE.containsMatchIn(content)) return emptySequence()
+        return content.lineSequence().map {
+            val line = METADATA.replace(it, "").trim { c -> c.isWhitespace() || c == '\uFEFF' }
+            // Some enhanced LRC writers use the first word's clock as the line clock.
+            val timed = FIRST_WORD.replace(line) { word -> "[" + word.groupValues[1] + "]" }
+            WORD.replace(timed, "").trim()
+        }.filter { it.isNotBlank() }
+    }
+
+    /** For known lyric fields and sidecar files only. Never turn rejected timed credits into prose. */
+    fun plainText(raw: String?): String? = cleanedLines(raw)
+        .filterNot { TIMESTAMP.containsMatchIn(it) || shouldSkip(it) || (it.startsWith("http", true) && "://" in it) }
+        .joinToString("\n")
+        .takeIf { it.isNotBlank() }
 
     /** 判断一段文本是否“看起来像 LRC”（≥3 个时间戳），对应网页里的 extractLrcString */
     fun looksLikeLrc(text: String?): Boolean {
         if (text.isNullOrEmpty()) return false
-        return LRC_HINT_RE.findAll(text).take(3).count() >= 3
+        return TIMESTAMP.findAll(text).take(3).count() >= 3
     }
 
-    fun parse(lrcText: String?): List<LyricsLine> {
-        if (lrcText.isNullOrEmpty()) return emptyList()
+    private data class Group(val times: List<Double>, val text: String)
 
-        data class Entry(val time: Double, val text: String)
-
-        val all = ArrayList<Entry>()
-        for (m in TS_RE.findAll(lrcText)) {
-            val minutes = m.groupValues[1].toIntOrNull() ?: continue
-            val seconds = m.groupValues[2].toDoubleOrNull() ?: continue
-            val text = m.groupValues[3].replace(Regex("""[\r\n]+"""), "").trim()
-            all += Entry(minutes * 60 + seconds, text)
-        }
-        if (all.isEmpty()) return emptyList()
-
-        // 找分割点：时间戳往前跳 > 30s
-        var splitIdx = -1
-        for (i in 1 until all.size) {
-            if (all[i].time < all[i - 1].time - 30) {
-                splitIdx = i
-                break
+    private fun groups(raw: String?): Sequence<Group> = sequence {
+        for (line in cleanedLines(raw)) {
+            var mark = TIMESTAMP.find(line)
+            var times = ArrayList<Double>()
+            while (mark != null) {
+                val seconds = mark.groupValues[2].replace(':', '.').toDouble()
+                times.add(mark.groupValues[1].toInt() * 60 + seconds)
+                val next = mark.next()
+                val text = line.substring(mark.range.last + 1, next?.range?.first ?: line.length).trim()
+                if (text.isNotEmpty()) {
+                    // [00:01][01:00]chorus repeats one lyric, [00:01]A[00:02]B has two.
+                    if (!shouldSkip(text)) yield(Group(times, text))
+                    times = ArrayList()
+                }
+                mark = next
             }
         }
+    }
 
-        val enRaw = if (splitIdx > 0) all.subList(0, splitIdx) else all
-        val zhRaw = if (splitIdx > 0) all.subList(splitIdx, all.size) else emptyList()
+    internal fun hasTimedLine(text: String): Boolean = groups(text).any()
 
-        fun shouldSkip(t: String): Boolean =
-            t.isEmpty() || SKIP_PATTERNS.any { it.containsMatchIn(t) }
-
-        // 中文按 10ms 分桶，允许 ±2 桶（±20ms）的取整漂移
-        val zhMap = HashMap<Int, String>()
-        for (z in zhRaw) {
-            if (shouldSkip(z.text)) continue
-            val key = Math.round(z.time * 100).toInt()
-            zhMap.putIfAbsent(key, z.text)
+    fun parse(lrcText: String?): List<LyricsLine> {
+        val result = ArrayList<LyricsLine>()
+        val originals = HashMap<Int, Int>()
+        var previous = 0.0
+        var translation = false
+        for ((times, text) in groups(lrcText)) {
+            // Only compare first stamps. Repeated chorus clocks can be minutes apart.
+            if (times.first() < previous - 30) translation = true
+            previous = times.first()
+            for (time in times) {
+                val key = Math.round(time * 100).toInt()
+                // 翻译段按 10ms 分桶，允许 ±20ms 取整漂移。交错双语要求时间完全一致。
+                val index = if (translation) originals[key] ?: originals[key + 1] ?: originals[key - 1]
+                    ?: originals[key + 2] ?: originals[key - 2]
+                else originals[key]?.takeIf { result[it].timeSec == time }
+                if (index != null) {
+                    val original = result[index]
+                    if (text == original.en || text == original.zh) continue
+                    if (original.zh.isEmpty()) {
+                        result[index] = original.copy(zh = text)
+                        continue
+                    }
+                }
+                // An out-of-order stanza or unmatched translation is still a valid line.
+                if (!translation) originals.putIfAbsent(key, result.size)
+                result += LyricsLine(timeSec = time, en = text, zh = "")
+            }
         }
-
-        val result = ArrayList<LyricsLine>(enRaw.size)
-        for (en in enRaw) {
-            if (shouldSkip(en.text)) continue
-            val key = Math.round(en.time * 100).toInt()
-            val zh = zhMap[key] ?: zhMap[key + 1] ?: zhMap[key - 1]
-                ?: zhMap[key + 2] ?: zhMap[key - 2] ?: ""
-            result += LyricsLine(timeSec = en.time, en = en.text, zh = zh)
-        }
-        return result
+        return result.sortedBy { it.timeSec }
     }
 
     /** 二分找最后一条 time <= position 的歌词（与网页 updateLyricsDisplay 相同） */
@@ -147,10 +196,7 @@ object LrcParser {
     /** 用 SYLT（同步歌词）帧构造 LRC 文本，复用同一条解析链路 */
     fun fromSyncedEntries(entries: List<Pair<Double, String>>): String =
         entries.joinToString("\n") { (time, text) ->
-            val total = time
-            val m = (total / 60).toInt()
-            val s = total - m * 60
-            val ss = String.format(java.util.Locale.US, "%05.2f", s)
-            "[%02d:%s]%s".format(java.util.Locale.US, m, ss, text)
+            val ms = Math.round(time * 1000)
+            "[%02d:%02d.%03d]%s".format(java.util.Locale.US, ms / 60000, ms / 1000 % 60, ms % 1000, text)
         }
 }

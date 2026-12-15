@@ -1,8 +1,0 @@
-{
-  "COMPRESSION_MODE": "auto",
-  "CPU_LIMIT_PERCENT": 75,
-  "AUDIO_KBPS": 0,
-  "AUTO_KBPS": 112,
-  "LITE_KBPS": 80,
-  "CACHE_MB": 2048
-}
