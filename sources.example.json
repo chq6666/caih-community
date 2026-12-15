@@ -1,0 +1,35 @@
+{
+  "defaultSource": "auto",
+  "auto": [
+    "helloworld",
+    "gd",
+    "xingchen",
+    "qixian"
+  ],
+  "sources": [
+    {
+      "type": "netease"
+    },
+    {
+      "type": "helloworld"
+    },
+    {
+      "type": "xingchen"
+    },
+    {
+      "type": "qixian"
+    },
+    {
+      "type": "jiexiang"
+    },
+    {
+      "type": "gd"
+    },
+    {
+      "type": "meting"
+    },
+    {
+      "type": "suyin"
+    }
+  ]
+}
