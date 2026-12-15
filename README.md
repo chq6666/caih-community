@@ -2,13 +2,21 @@
 
 CAIH 是一个**播放自己音乐库的播放器**。让电脑或 NAS 保存歌曲并运行 CAIH 服务，手机装 App，或者直接用浏览器，就能听同一份曲库。**只装 APK 不会出现歌曲**：社区版没有内置歌库或默认服务器。
 
-[下载 Android APK](https://github.com/chq6666/caih-community/releases/download/v2.4/caih-community-2.4.apk) · [下载完整源码 ZIP](https://github.com/chq6666/caih-community/releases/download/v2.4/caih-community-source-2.4.zip) · [v2.4 发布说明](https://github.com/chq6666/caih-community/releases/tag/v2.4)
+[下载 Android APK](https://github.com/chq6666/caih-community/releases/download/v2.4/caih-community-2.4.apk) · [下载完整源码 ZIP](https://github.com/chq6666/caih-community/releases/download/v2.4/caih-community-source-2.4.zip) · [下载 Windows 一键启动包](https://github.com/chq6666/caih-community/releases/download/v2.4/caih-server-local-win-x64-2.0.zip) · [v2.4 发布说明](https://github.com/chq6666/caih-community/releases/tag/v2.4)
 
 ## 已经有 CAIH 服务器？
 
 下载 APK（Android 7.0 及以上）。打开 App，填入服务地址，例如 `http://192.168.1.100:31415`，把示例 IP 换成自己的服务器地址。点 **测试连接 → 保存并进入**。不想装 App，也可以在浏览器打开同一个地址。
 
-## 没有服务器？用自己的电脑先跑起来
+## 没有服务器？Windows 可以一键启动
+
+1. [下载 Windows x64 一键包](https://github.com/chq6666/caih-community/releases/download/v2.4/caih-server-local-win-x64-2.0.zip)，在资源管理器里选「全部解压」。不需要安装 Node.js、FFmpeg，也不用运行 npm。
+2. 双击 `启动服务.bat`，等窗口显示「已启动」，不要关掉窗口。
+3. 把音乐放进 `music`。打开新生成的 `连接信息.html`，点「打开网页播放器」。手机和电脑在同一家庭网络时，可扫二维码听歌，或把页面上的「手机连接」地址填到 Android App。
+
+只想在当前电脑听，用 `工具/仅本机启动.bat`。详细步骤和排查见 [Windows 一键启动指南](docs/local-windows.md)。请只在可信局域网运行，不要映射端口到公网。
+
+## macOS、Linux 或想自己配环境？从源码启动
 
 **1. 下载并解压。** 安装 Node.js（项目要求 20.3 或以上，推荐 24）。下载上面的「完整源码 ZIP」，在解压后的目录打开终端；这个目录里应当看得到 `package.json` 和 `server.js`。
 

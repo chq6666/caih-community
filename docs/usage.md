@@ -2,6 +2,8 @@
 
 本源码包包含 Android 自托管版、服务端和网页播放器。Android 最低支持 7.0，包名为 `com.example.myapplication12.community`。首次启动只显示连接服务器页面，未配置时不会向任何默认播放器发出曲库、音频或房间请求。
 
+Windows 本机或家用局域网可先看 [一键启动指南](local-windows.md)，无需准备 Node.js 或 FFmpeg。下方是从源码启动的方法。
+
 ## 开始使用
 
 1. 安装 Node.js 20.3 或更高版本。在源码目录执行 `npm ci --omit=dev --ignore-scripts` 和 `node deploy.js check`，然后运行 `node server.js`。
